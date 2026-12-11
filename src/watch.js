@@ -1,6 +1,9 @@
 // "jarvis, play <YouTube search or link>" and friends.
 // Finds the video with yt-dlp and tells the streamer (streamer/index.js) to Go Live with it
 // in the voice channel of whoever asked. YouTube only: Jellyfin is for personal use.
+//
+// Media playback: "jarvis, play anime|movie|tv <title>" resolves via src/mediaSources.js
+// (Anivexa / Miruro / VidSrc) and feeds the same streamer /play endpoint.
 const { execFile } = require('child_process');
 const path = require('path');
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
@@ -9,6 +12,14 @@ const logger = require('./logger');
 const { titleFor, applyTitle } = require('./honorific');
 const history = require('./history');
 const { searchImdb, searchAnilist } = require('./mediaSearch');
+
+// NEW: media source resolver. Optional — if missing, media commands reply politely.
+let mediaSources = null;
+try {
+  mediaSources = require('./mediaSources');
+} catch (err) {
+  logger.warn('mediaSources not available — "play anime/movie/tv" disabled:', err.message);
+}
 
 const PREFIX = String.raw`^\s*(?:hey\s+)?jarvis[\s,:!.-]*(?:please\s+)?(?:can\s+you\s+)?`;
 const END = String.raw`[\s.!?]*$`;
@@ -30,10 +41,13 @@ const STOP_RE = re(String.raw`(?:stop|end)(?:\s+(?:the\s+)?(?:stream|streaming|v
 const NOW_RE = re(String.raw`(?:what(?:'s|\s+is)\s+(?:playing|on)|what\s+are\s+we\s+watching|now\s+playing)`);
 const PROFILE_RE = re(String.raw`(?:use\s+|switch\s+to\s+)?(?:profile|encoder|mode)\s+(a|b)`);
 const WHICH_PROFILE_RE = re(String.raw`(?:which|what)\s+(?:profile|encoder|mode)(?:\s+is\s+(?:it|on|this))?`);
+// NEW: media play — "play anime X", "play movie Y", "play tv Z".
+// Must be checked BEFORE PLAY_RE, otherwise the generic rule catches it and tries YouTube.
+const MEDIA_PLAY_RE = re(String.raw`(?:play|put\s+on|stream|watch)\s+(anime|movie|tv)\s+(.+?)`);
 const PLAY_RE = re(String.raw`(?:play|put\s+on|stream|watch)\s+(.+?)`);
 
 // Remembered between commands.
-let current = null; // { video, textChannel, guildId, channelId, by, entry, remoteMsg, ticks, retried }
+let current = null; // { video, itemId?, textChannel, guildId, channelId, by, entry, remoteMsg, ticks, retried }
 let watcher = null;
 let queue = []; // [{ target, title, by }]
 let played = []; // earlier videos this session, for "previous"
@@ -172,6 +186,53 @@ async function startPlayback(target, ctx, start = 0) {
   return v;
 }
 
+// NEW: media item playback (Anivexa / Miruro / VidSrc). Item comes from mediaSources.js
+// and already has the { id, title, path, headers?, subtitle?, durationSeconds? } shape the
+// streamer expects. We set retried:true so the watcher skips the YouTube-specific retry path.
+async function startMediaPlayback(item, ctx, start = 0) {
+  await ctl('/play', {
+    guildId: ctx.guildId,
+    channelId: ctx.channelId,
+    start,
+    item,
+  });
+
+  const prev = current;
+  if (prev?.entry && !prev.entry.endedAt) history.update(prev.entry, { ended: true });
+
+  current = {
+    itemId: item.id,
+    video: {
+      id: item.id,
+      title: item.title,
+      url: null,
+      channel: '',
+      duration: item.durationSeconds || null,
+      isLive: false,
+      thumb: null,
+    },
+    textChannel: ctx.textChannel,
+    guildId: ctx.guildId,
+    channelId: ctx.channelId,
+    by: ctx.by || prev?.by || null,
+    remoteMsg: prev?.remoteMsg || null,
+    ticks: 0,
+    retried: true, // media items can't be re-resolved from an expiring m3u8 URL
+    entry: null,
+  };
+  try {
+    current.entry = history.begin({
+      title: item.title, kind: 'media', series: '', url: '', ids: { media: item.id },
+      by: current.by, guildId: ctx.guildId, durationSec: item.durationSeconds || null, startSec: start,
+    });
+  } catch (err) {
+    logger.warn('history.begin failed for media item:', err.message);
+  }
+  startWatcher();
+  postRemote({ fresh: true });
+  return item;
+}
+
 /** Next in the queue (1) or the previous video (-1). Resolves to the video, or null if there isn't one. */
 async function advance(step) {
   if (!current) return null;
@@ -194,13 +255,14 @@ function startWatcher() {
       return;
     }
     if (!current) return stopWatcher();
-    const mine = status.itemId === `yt:${current.video.id}`;
-    if (mine && Number.isFinite(status.position)) history.update(current.entry, { positionSec: status.position });
+    // CHANGED: media items report their own item.id; YouTube items use the "yt:<id>" prefix.
+    const mine = status.itemId === (current.itemId ?? `yt:${current.video.id}`);
+    if (current.entry && mine && Number.isFinite(status.position)) history.update(current.entry, { positionSec: status.position });
     if (['playing', 'paused'].includes(status.state) && ++current.ticks % 3 === 0) postRemote({ status });
 
     if (status.state === 'ended' && mine) {
       const finished = current.video;
-      history.update(current.entry, { finished: true, positionSec: finished.duration || status.position });
+      if (current.entry) history.update(current.entry, { finished: true, positionSec: finished.duration || status.position });
       let up = null;
       try {
         up = WATCH.autoplay ? await advance(1) : null;
@@ -215,7 +277,8 @@ function startWatcher() {
     }
     if (status.state === 'error') {
       // YouTube links expire after a few hours (a long pause, say): fetch fresh ones once and carry on.
-      if (!current.retried) {
+      // CHANGED: skip this for media items — their URL is an m3u8 with a CoorenLabs session baked in.
+      if (!current.retried && !current.itemId) {
         const at = Math.max(0, (status.position || current.entry?.positionSec || 0) - 3);
         const ctx = { ...current, goingBack: true };
         const wasRetried = true;
@@ -228,13 +291,13 @@ function startWatcher() {
         }
       }
       current.textChannel?.send(`The stream ran into trouble, I'm afraid: \`${(status.error || 'unknown error').slice(0, 300)}\``).catch(() => {});
-      history.update(current.entry, { ended: true });
+      if (current.entry) history.update(current.entry, { ended: true });
       await closeRemote('Stream error');
       current = null;
       return stopWatcher();
     }
     if (status.state === 'idle') {
-      history.update(current.entry, { ended: true });
+      if (current.entry) history.update(current.entry, { ended: true });
       await closeRemote('Stopped');
       current = null;
       stopWatcher();
@@ -251,7 +314,7 @@ function stopWatcher() {
 async function stopAll() {
   await ctl('/stop', {});
   if (current) {
-    history.update(current.entry, { ended: true });
+    if (current.entry) history.update(current.entry, { ended: true });
     await closeRemote('Stopped');
   }
   current = null;
@@ -280,8 +343,9 @@ function remoteView(status) {
   const embed = new EmbedBuilder()
     .setColor(paused ? 0xffb547 : 0xff0033)
     .setAuthor({ name: paused ? '⏸  Paused' : v.isLive ? '🔴  Live' : '▶  Now showing' })
-    .setTitle(v.title.slice(0, 256))
-    .setURL(v.url)
+    .setTitle(v.title.slice(0, 256));
+  if (v.url) embed.setURL(v.url);
+  embed
     .setDescription(
       [
         v.channel || null,
@@ -379,6 +443,72 @@ async function cmdPlay(message, query, reply, { toQueue = false } = {}) {
   }
 }
 
+// NEW: "jarvis, play anime|movie|tv <title> [season N] [episode N]"
+async function cmdPlayMedia(message, match, reply) {
+  if (!mediaSources) {
+    return reply("Media playback isn't set up yet, sir — src/mediaSources.js is missing.");
+  }
+  const voice = message.member?.voice?.channel;
+  if (!voice) return reply("Do join a voice channel first, sir, and I'll put it on there.");
+  const by = who(message.author, message.member);
+  const type = match[1].toLowerCase();
+  let query = match[2].trim();
+
+  // Extract "season N" and "episode N" from anywhere in the query (any order, optional).
+  let season = 1;
+  let episode = 1;
+  let m;
+  if ((m = query.match(/\s+season\s+(\d+)/i))) {
+    season = parseInt(m[1], 10);
+    query = query.replace(m[0], ' ').replace(/\s+/g, ' ').trim();
+  }
+  if ((m = query.match(/\s+(?:episode|ep)\.?\s*(\d+)/i))) {
+    episode = parseInt(m[1], 10);
+    query = query.replace(m[0], ' ').replace(/\s+/g, ' ').trim();
+  }
+  if (type === 'tv') query = query.replace(/^show\s+/i, '').trim();
+  if (!query) return reply('What would you like me to play, sir?');
+
+  await message.channel.sendTyping().catch(() => {});
+
+  try {
+    let item;
+    if (type === 'anime') {
+      const list = await searchAnilist(query).catch((e) => ({ error: e.message }));
+      if (!Array.isArray(list)) throw new Error(`couldn't reach AniList: ${list.error}`);
+      if (!list.length) return reply(`Nothing came up on AniList for "${query}", sir.`);
+      const hit = list[0];
+      try {
+        item = await mediaSources.resolveMiruro({ anilistId: hit.id, episode });
+      } catch (mirrorErr) {
+        logger.warn('Miruro failed, trying Anivexa:', mirrorErr.message);
+        item = await mediaSources.resolveAnivexa({ anilistId: hit.id, episode, audio: 'sub' });
+      }
+    } else {
+      const hits = await mediaSources.tmdbSearch(query);
+      if (!hits.length) return reply(`Nothing came up on TMDB for "${query}", sir.`);
+      const hit = hits[0];
+      if (type === 'movie') {
+        item = await mediaSources.resolveVidsrc({ tmdbId: hit.tmdbId, type: 'movie' });
+      } else {
+        item = await mediaSources.resolveVidsrc({ tmdbId: hit.tmdbId, type: 'tv', season, episode });
+      }
+    }
+
+    await startMediaPlayback(item, {
+      guildId: message.guildId,
+      channelId: voice.id,
+      textChannel: message.channel,
+      by,
+    });
+    logger.info(`${message.author.tag} started media "${item.title}" in #${voice.name}`);
+    return reply(`Right away, sir. Now showing **${item.title}** in ${voice}.`);
+  } catch (err) {
+    logger.error('Media playback failed:', err);
+    return reply(`I'm afraid I couldn't start that, sir: ${err.message}`);
+  }
+}
+
 async function cmdSearch(message, query, where, reply) {
   await message.channel.sendTyping().catch(() => {});
   if (where === 'imdb' || where === 'anilist' || where === 'anime') {
@@ -435,7 +565,8 @@ async function handleWatchCommand(message) {
     ['history', HISTORY_RE], ['search', SEARCH_RE], ['remote', REMOTE_RE], ['showQueue', SHOW_QUEUE_RE],
     ['clearQueue', CLEAR_QUEUE_RE], ['queue', QUEUE_RE], ['prev', PREV_RE], ['next', NEXT_RE],
     ['seekTo', SEEK_TO_RE], ['seekBy', SEEK_BY_RE], ['pause', PAUSE_RE], ['resume', RESUME_RE], ['stop', STOP_RE],
-    ['now', NOW_RE], ['profile', PROFILE_RE], ['whichProfile', WHICH_PROFILE_RE], ['play', PLAY_RE],
+    ['now', NOW_RE], ['profile', PROFILE_RE], ['whichProfile', WHICH_PROFILE_RE],
+    ['playMedia', MEDIA_PLAY_RE], ['play', PLAY_RE], // CHANGED: media before generic play
   ]) {
     match = content.match(regex);
     if (match) { command = name; break; }
@@ -454,6 +585,9 @@ async function handleWatchCommand(message) {
     switch (command) {
       case 'play':
         await cmdPlay(message, match[1], reply);
+        break;
+      case 'playMedia': // NEW
+        await cmdPlayMedia(message, match, reply);
         break;
       case 'queue':
         await cmdPlay(message, match[1], reply, { toQueue: true });

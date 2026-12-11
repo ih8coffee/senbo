@@ -1,4 +1,4 @@
-// Senbo streamer: a selfbot that Go Lives video files into a voice channel.
+﻿// Senbo streamer: a selfbot that Go Lives video files into a voice channel.
 // Runs as its own process (PM2 app "senbo-streamer") and only takes orders from
 // Senbo over a local HTTP port protected by a shared secret.
 //
@@ -400,7 +400,7 @@ function input(src, item, start) {
     // ask in 10 MB pieces and seek with byte ranges (tested: 5:00 seek in ~8 s instead of hanging).
     ...(/googlevideo\.com/i.test(src) ? ['-seekable', '1', '-request_size', '10485760'] : []),
     ...(net
-      ? ['-reconnect', '1', '-reconnect_on_network_error', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
+      ? ['-reconnect', '1', '-reconnect_on_network_error', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-allowed_extensions', 'ALL', '-allowed_segment_extensions', 'ALL', '-extension_picky', '0',
          ...(item.headers ? ['-headers', String(item.headers).replace(/\r?\n?$/, '\r\n')] : [])]
       : []),
     '-i', src,
@@ -591,7 +591,7 @@ const handlers = {
     if (b?.source && !b.item) {
       log(`Play request: source ${b.source.type}`);
       b.item = await resolveSource(b.source);
-      log(`Resolved source -> "${b.item.title}" @ ${b.item.path.slice(0, 80)}${b.item.path.length > 80 ? '…' : ''}`);
+      log(`Resolved source -> "${b.item.title}" @ ${b.item.path.slice(0, 80)}${b.item.path.length > 80 ? 'â€¦' : ''}`);
     } else {
       log(`Play request: "${b?.item?.title}"`);
     }
