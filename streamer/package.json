@@ -1,0 +1,26 @@
+{
+  "name": "senbo-streamer",
+  "version": "1.5.0",
+  "private": true,
+  "description": "Selfbot that Go Lives YouTube videos into Discord voice, controlled by Senbo.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=22.4.0"
+  },
+  "dependencies": {
+    "@dank074/discord-video-stream": "^7.0.0",
+    "@definisi/vidsrc-scraper": "^2.0.2",
+    "@lng2004/discord.js-selfbot-v13": "^3.7.2",
+    "dotenv": "^16.4.5",
+    "koffi": "^3.4.1"
+  },
+  "allowScripts": {
+    "koffi@3.4.1": true,
+    "node-av@6.2.0": true,
+    "zeromq@6.8.0": true
+  }
+}

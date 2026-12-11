@@ -1,0 +1,79 @@
+﻿# ===== secrets — NEVER commit these =====
+.env
+.env.*
+*.env
+*.env.*
+env.txt
+envs.txt
+env-*.txt
+env-*
+*.env.bak
+*.env.bak-*
+*.env.backup
+*.env.old
+*.env.orig
+*.env.save
+*.env~
+*.env.swp
+.env~
+.env.local
+.env.*.local
+env.local
+env.production
+env.development
+
+# re-include templates (must come AFTER the ignore rules above)
+!.env.example
+!*.env.example
+
+# explicit streamer paths (belt and braces)
+streamer/streamer.env
+streamer/*.env
+streamer/*.env.*
+
+# keys and certs
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*.cer
+*.jks
+
+# secret-ish filenames
+secrets.json
+secrets.yml
+secrets.yaml
+credentials.json
+service-account*.json
+
+# ===== deps =====
+node_modules/
+
+# ===== logs / runtime =====
+*.log
+logs/
+pm2*.log
+npm-debug.log*
+
+# ===== os / editor =====
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# ===== temp files the streamer creates =====
+*.tmp
+*.nut
+
+# explicit backups — belt and braces
+streamer/streamer.env.bak-qsv
+watch.env.bak-1.6.0
+env-additions.txt
+
+# re-include templates (must come AFTER all ignore rules)
+!streamer/*.env.example
+
+# re-include the streamer template (must come AFTER streamer/*.env.*)
+!streamer/*.env.example

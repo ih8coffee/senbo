@@ -1,0 +1,696 @@
+// "jarvis, play One Piece 926" and friends.
+// Finds the file in Jellyfin and tells the streamer (streamer/index.js) to Go Live with it
+// in the voice channel of whoever asked.
+const { WATCH } = require('./config');
+const logger = require('./logger');
+const { titleFor, applyTitle } = require('./honorific');
+const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, AttachmentBuilder } = require('discord.js');
+const history = require('./history');
+const { searchAll } = require('./mediaSearch');
+
+const PREFIX = String.raw`^\s*(?:hey\s+)?jarvis[\s,:!.-]*(?:please\s+)?(?:can\s+you\s+)?`;
+const END = String.raw`[\s.!?]*$`;
+const re = (body) => new RegExp(PREFIX + body + END, 'i');
+
+const NEXT_RE = re(String.raw`(?:next\s+episode|play\s+the\s+next\s+(?:one|episode)|skip\s+(?:this\s+)?episode)`);
+const SEEK_TO_RE = re(String.raw`(?:skip|jump|go|seek)\s+to\s+(\d{1,2}:\d{2}(?::\d{2})?|\d+\s*(?:m|min|mins|minutes?))`);
+const SEEK_BY_RE = re(String.raw`(?:skip\s+|go\s+|jump\s+)?(forward|ahead|back|backwards|rewind)\s+(\d+)\s*(s|secs?|seconds?|m|mins?|minutes?)?`);
+const PAUSE_RE = re(String.raw`pause(?:\s+(?:the\s+)?(?:stream|movie|show|episode|video))?`);
+const RESUME_RE = re(String.raw`(?:resume|unpause|continue)(?:\s+(?:the\s+)?(?:stream|movie|show|episode|video))?`);
+const STOP_RE = re(String.raw`(?:stop|end)(?:\s+(?:the\s+)?(?:stream|streaming|movie|show|episode|video|watching|playback))?`);
+const NOW_RE = re(String.raw`(?:what(?:'s|\s+is)\s+(?:playing|on)|what\s+are\s+we\s+watching|now\s+playing)`);
+const PROFILE_RE = re(String.raw`(?:use\s+|switch\s+to\s+)?(?:profile|encoder|mode)\s+(a|b)`);
+const WHICH_PROFILE_RE = re(String.raw`(?:which|what)\s+(?:profile|encoder|mode)(?:\s+is\s+(?:it|on|this))?`);
+const PREV_RE = re(String.raw`(?:previous\s+episode|last\s+episode|play\s+the\s+(?:previous|last)\s+(?:one|episode)|go\s+back\s+an?\s+episode)`);
+const REMOTE_RE = re(String.raw`(?:show\s+(?:me\s+)?(?:the\s+)?)?(?:remote|controls)`);
+const SEARCH_RE = re(String.raw`(?:search|look\s+up|find)(?:\s+(imdb|anilist|anime))?(?:\s+for)?\s+(.+?)`);
+const HISTORY_RE = re(String.raw`(?:(?:show\s+(?:me\s+)?)?(?:the\s+)?(?:watch\s+)?history|what\s+(?:have|did)\s+we\s+watch(?:ed)?(?:\s+lately|\s+recently)?)(?:\s+(?:for|of)\s+(.+?))?`);
+const PLAY_RE = re(String.raw`(?:play|put\s+on|stream)\s+(.+?)`);
+
+const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'vtt', 'mov_text', 'text']);
+
+// Remembered between commands: what's on, and where to announce things.
+let current = null; // { item, series, episodes, textChannel, guildId, channelId, subsMode, by, entry, remoteMsg }
+let watcher = null;
+
+// ---------- helpers ----------
+
+const norm = (s) => (s || '').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const pad = (n) => String(n ?? 0).padStart(2, '0');
+
+function fmtTime(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+function parseTime(text) {
+  const t = text.trim().toLowerCase();
+  if (t.includes(':')) return t.split(':').map(Number).reduce((acc, n) => acc * 60 + n, 0);
+  return parseInt(t, 10) * 60; // "45m" / "45 minutes"
+}
+
+function displayTitle(item) {
+  if (item.Type === 'Episode') {
+    return `${item.SeriesName} S${pad(item.ParentIndexNumber)}E${pad(item.IndexNumber)}${item.Name ? ` – ${item.Name}` : ''}`;
+  }
+  return item.ProductionYear ? `${item.Name} (${item.ProductionYear})` : item.Name;
+}
+
+// ---------- Jellyfin ----------
+
+async function jf(path, params = {}) {
+  const url = new URL(path, WATCH.jellyfinUrl);
+  for (const [k, v] of Object.entries(params)) if (v != null) url.searchParams.set(k, String(v));
+  const res = await fetch(url, {
+    headers: { Authorization: `MediaBrowser Token="${WATCH.jellyfinApiKey}"` },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`Jellyfin answered ${res.status} for ${path}`);
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+const FIELDS = 'Path,MediaStreams,ProductionYear,ProviderIds';
+
+async function search(query, types) {
+  const r = await jf('/Items', { searchTerm: query, IncludeItemTypes: types, Recursive: true, Limit: 10, Fields: FIELDS });
+  return r?.Items || [];
+}
+
+async function getItem(id) {
+  const r = await jf('/Items', { Ids: id, Fields: FIELDS });
+  return r?.Items?.[0] || null;
+}
+
+async function episodesOf(seriesId) {
+  const r = await jf(`/Shows/${seriesId}/Episodes`, { Fields: FIELDS, UserId: WATCH.jellyfinUserId || undefined });
+  return (r?.Items || []).filter((e) => e.Path && e.LocationType !== 'Virtual');
+}
+
+async function findSeries(name) {
+  const hits = await search(name, 'Series');
+  return hits.find((s) => norm(s.Name) === norm(name)) || hits[0] || null;
+}
+
+async function seriesStart(series) {
+  const episodes = await episodesOf(series.Id);
+  let ep = null;
+  if (WATCH.jellyfinUserId) {
+    const nextUp = await jf('/Shows/NextUp', { SeriesId: series.Id, UserId: WATCH.jellyfinUserId, Limit: 1 }).catch(() => null);
+    const id = nextUp?.Items?.[0]?.Id;
+    if (id) ep = episodes.find((e) => e.Id === id) || null;
+  }
+  ep = ep || episodes.find((e) => e.ParentIndexNumber !== 0) || episodes[0] || null;
+  return ep ? { item: ep, series, episodes } : { missing: `any episodes of ${series.Name}` };
+}
+
+async function episodeByNumber(series, season, number) {
+  const episodes = await episodesOf(series.Id);
+  let ep;
+  if (season != null) {
+    ep = episodes.find((e) => e.ParentIndexNumber === season && e.IndexNumber === number);
+  } else {
+    // "One Piece 926": a unique episode number wins, otherwise count through the regular episodes.
+    const regular = episodes.filter((e) => e.ParentIndexNumber !== 0);
+    const same = regular.filter((e) => e.IndexNumber === number);
+    ep = same.length === 1 ? same[0] : regular[number - 1];
+  }
+  const label = season != null ? `S${pad(season)}E${pad(number)}` : `episode ${number}`;
+  return ep ? { item: ep, series, episodes } : { missing: `${series.Name} ${label}` };
+}
+
+async function resolve(query) {
+  const q = query.trim();
+
+  // Exact title first, so "Blade Runner 2049" isn't read as episode 2049 of "Blade Runner".
+  const direct = await search(q, 'Movie,Series');
+  const exact = direct.find((i) => norm(i.Name) === norm(q));
+  if (exact) return exact.Type === 'Movie' ? { item: exact } : seriesStart(exact);
+
+  let m = q.match(/^(.*?)\s+s(?:eason)?\s*(\d{1,2})\s*e(?:p(?:isode)?)?\s*(\d{1,4})$/i) ||
+    q.match(/^(.*?)\s+season\s+(\d{1,2})\s+episode\s+(\d{1,4})$/i);
+  if (m) {
+    const series = await findSeries(m[1]);
+    return series ? episodeByNumber(series, +m[2], +m[3]) : null;
+  }
+
+  m = q.match(/^(.*?)\s+(?:episode\s+|ep\.?\s*|#)?(\d{1,4})$/i);
+  if (m) {
+    const series = await findSeries(m[1]);
+    if (series) return episodeByNumber(series, null, +m[2]);
+  }
+
+  const best = direct[0];
+  if (!best) return null;
+  return best.Type === 'Movie' ? { item: best } : seriesStart(best);
+}
+
+// Picks the audio track and (if wanted) a text subtitle track to burn in.
+function pickTracks(item, subsMode) {
+  const streams = item.MediaStreams || [];
+  const audio = streams.filter((s) => s.Type === 'Audio' && !s.IsExternal);
+  const isEnglish = (s) => ['eng', 'en'].includes((s.Language || '').toLowerCase());
+  // English audio when the file has it ("subbed" keeps the original/default track instead).
+  const a =
+    (subsMode !== 'subbed' && audio.find(isEnglish)) ||
+    audio.find((s) => s.IsDefault) ||
+    audio[0];
+  const audioLang = (a?.Language || '').toLowerCase();
+  const foreignAudio = audioLang && !['eng', 'en', 'und'].includes(audioLang);
+  const wantSubs = subsMode === 'on' || subsMode === 'subbed' || (subsMode !== 'off' && foreignAudio);
+
+  let subtitle = null;
+  if (wantSubs) {
+    const subs = streams.filter((s) => s.Type === 'Subtitle' && TEXT_SUB_CODECS.has((s.Codec || '').toLowerCase()));
+    const english = (s) => ['eng', 'en'].includes((s.Language || '').toLowerCase()) || /english/i.test(s.DisplayTitle || s.Title || '');
+    const pick =
+      subs.find((s) => s.IsExternal && s.Path && english(s)) ||
+      subs.find((s) => !s.IsExternal && english(s) && !s.IsForced) ||
+      subs.find((s) => english(s)) ||
+      (subsMode === 'on' || subsMode === 'subbed' ? subs[0] : null);
+    if (pick?.IsExternal && pick.Path) {
+      subtitle = { path: pick.Path };
+    } else if (pick) {
+      const internal = streams.filter((s) => s.Type === 'Subtitle' && !s.IsExternal).sort((x, y) => x.Index - y.Index);
+      subtitle = { si: internal.indexOf(pick) };
+    }
+  }
+
+  return { audioIndex: a ? a.Index : null, subtitle, wantedSubs: wantSubs };
+}
+
+// ---------- streamer control ----------
+
+async function ctl(path, body) {
+  let res;
+  try {
+    res = await fetch(`http://127.0.0.1:${WATCH.streamerPort}${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json', 'x-streamer-secret': WATCH.streamerSecret },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(45000),
+    });
+  } catch (err) {
+    if (err?.name === 'TimeoutError') throw new Error('the streaming account took too long to respond');
+    throw new Error('STREAMER_DOWN');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `streamer answered ${res.status}`);
+  return data;
+}
+
+async function startPlayback(entry, { guildId, channelId, textChannel, subsMode, by }, start = 0) {
+  const item = entry.item.MediaStreams ? entry.item : await getItem(entry.item.Id);
+  const tracks = pickTracks(item, subsMode);
+  await ctl('/play', {
+    guildId,
+    channelId,
+    start,
+    item: {
+      id: item.Id,
+      path: item.Path,
+      title: displayTitle(item),
+      audioIndex: tracks.audioIndex,
+      subtitle: tracks.subtitle,
+      durationSeconds: item.RunTimeTicks ? item.RunTimeTicks / 1e7 : null,
+      fps: (item.MediaStreams || []).find((s) => s.Type === 'Video')?.RealFrameRate ?? null,
+    },
+  });
+  const prev = current;
+  if (prev?.entry && !prev.entry.endedAt) history.update(prev.entry, { ended: true });
+  const series = entry.series || null;
+  current = {
+    item, series, episodes: entry.episodes || null, textChannel, guildId, channelId, subsMode,
+    by: by || prev?.by || null, entry: null, remoteMsg: prev?.remoteMsg || null, ticks: 0,
+  };
+  current.entry = history.begin({
+    title: displayTitle(item),
+    kind: item.Type === 'Episode' ? 'episode' : 'movie',
+    series: item.SeriesName || null,
+    season: item.ParentIndexNumber, episode: item.IndexNumber,
+    year: item.ProductionYear || series?.ProductionYear || null,
+    ids: providerIds(item.Type === 'Episode' ? series || item : item, item),
+    by: current.by, guildId, durationSec: item.RunTimeTicks ? item.RunTimeTicks / 1e7 : null, startSec: start,
+  });
+  startWatcher();
+  postRemote({ fresh: true }).catch((err) => logger.warn('Remote post failed:', err.message));
+  return { item, tracks };
+}
+
+// IMDb/TMDb/TVDb/AniList ids where Jellyfin knows them (series ids for episodes), for history and later lookups.
+function providerIds(main, item) {
+  const p = main?.ProviderIds || {};
+  const ids = { jellyfin: item.Id };
+  if (p.Imdb) ids.imdb = p.Imdb;
+  if (p.Tmdb) ids.tmdb = p.Tmdb;
+  if (p.Tvdb) ids.tvdb = p.Tvdb;
+  if (p.AniList || p.Anilist) ids.anilist = p.AniList || p.Anilist;
+  return ids;
+}
+
+function nextEpisode(step = 1) {
+  if (!current?.episodes || current.item.Type !== 'Episode') return null;
+  const i = current.episodes.findIndex((e) => e.Id === current.item.Id);
+  return i >= 0 ? current.episodes[i + step] || null : null;
+}
+const previousEpisode = () => nextEpisode(-1);
+
+async function markPlayed(itemId) {
+  if (!WATCH.jellyfinUserId) return;
+  const url = new URL(`/UserPlayedItems/${itemId}`, WATCH.jellyfinUrl);
+  url.searchParams.set('userId', WATCH.jellyfinUserId);
+  await fetch(url, { method: 'POST', headers: { Authorization: `MediaBrowser Token="${WATCH.jellyfinApiKey}"` } }).catch(() => {});
+}
+
+// Watches for an episode finishing, so the next one can start on its own.
+function startWatcher() {
+  if (watcher) return;
+  watcher = setInterval(async () => {
+    let status;
+    try {
+      status = await ctl('/status');
+    } catch {
+      return;
+    }
+    if (!current) return stopWatcher();
+    if (status.itemId === current.item.Id && Number.isFinite(status.position)) history.update(current.entry, { positionSec: status.position });
+    if (['playing', 'paused'].includes(status.state) && ++current.ticks % 3 === 0) {
+      postRemote({ status }).catch(() => {});
+    }
+    if (status.state === 'ended' && status.itemId === current.item.Id) {
+      const finished = current.item;
+      history.update(current.entry, { finished: true, positionSec: current.entry.durationSec || status.position });
+      markPlayed(finished.Id);
+      const next = WATCH.autoplay ? nextEpisode() : null;
+      if (!next) {
+        current.textChannel?.send(`That's the end of **${displayTitle(finished)}**.`).catch(() => {});
+        await closeRemote('Finished');
+        current = null;
+        return stopWatcher();
+      }
+      try {
+        const { item } = await startPlayback({ item: next, series: current.series, episodes: current.episodes }, current);
+        current.textChannel?.send(`Up next: **${displayTitle(item)}**.`).catch(() => {});
+      } catch (err) {
+        logger.error('Autoplay failed:', err);
+        await closeRemote('Stopped');
+        current = null;
+        stopWatcher();
+      }
+    } else if (status.state === 'error') {
+      current.textChannel?.send(`The stream ran into trouble, I'm afraid: \`${(status.error || 'unknown error').slice(0, 300)}\``).catch(() => {});
+      history.update(current.entry, { ended: true });
+      await closeRemote('Stream error');
+      current = null;
+      stopWatcher();
+    } else if (status.state === 'idle') {
+      history.update(current.entry, { ended: true });
+      await closeRemote('Stopped');
+      current = null;
+      stopWatcher();
+    }
+  }, 10000);
+  watcher.unref?.();
+}
+
+function stopWatcher() {
+  if (watcher) clearInterval(watcher);
+  watcher = null;
+}
+
+// ---------- commands ----------
+
+async function cmdPlay(message, query, reply) {
+  let subsMode = 'auto';
+  query = query
+    // "subbed" = original/default audio track + English subtitles (anime-style)
+    .replace(/\s+(?:subbed|original\s+audio)$/i, () => { subsMode = 'subbed'; return ''; })
+    // "with subs" = English audio when available + English subtitles
+    .replace(/\s+(?:with\s+)?(?:english\s+)?(?:subs|subtitles)$/i, () => { subsMode = 'on'; return ''; })
+    .replace(/\s+(?:no|without)\s+(?:subs|subtitles)$/i, () => { subsMode = 'off'; return ''; });
+
+  const voice = message.member?.voice?.channel;
+  if (!voice) return reply('Do join a voice channel first, sir, and I\'ll put it on there.');
+
+  logger.info(`${message.author.tag} asked to play "${query}"`);
+  const found = await resolve(query);
+  if (!found) return reply(`I couldn't find anything called "${query}" in the library, sir.`);
+  if (found.missing) return reply(`I'm afraid ${found.missing} isn't in the library yet, sir.`);
+
+  await message.channel.sendTyping().catch(() => {});
+  const { item, tracks } = await startPlayback(found, {
+    guildId: message.guildId,
+    channelId: voice.id,
+    textChannel: message.channel,
+    subsMode,
+    by: { id: message.author.id, name: message.member?.displayName || message.author.username },
+  });
+  const subsNote = tracks.subtitle ? ' with English subtitles' : tracks.wantedSubs ? ' (no English text subtitles found)' : '';
+  logger.info(`${message.author.tag} started "${displayTitle(item)}" in #${voice.name}`);
+  return reply(`Right away, sir. Now showing **${displayTitle(item)}**${subsNote} in ${voice}.`);
+}
+
+async function handleWatchCommand(message) {
+  if (!WATCH.enabled || !message.guildId) return false;
+  const content = message.content || '';
+
+  let command = null;
+  let match = null;
+  for (const [name, regex] of [
+    ['history', HISTORY_RE], ['search', SEARCH_RE], ['remote', REMOTE_RE], ['prev', PREV_RE],
+    ['next', NEXT_RE], ['seekTo', SEEK_TO_RE], ['seekBy', SEEK_BY_RE], ['pause', PAUSE_RE],
+    ['resume', RESUME_RE], ['stop', STOP_RE], ['now', NOW_RE],
+    ['profile', PROFILE_RE], ['whichProfile', WHICH_PROFILE_RE], ['play', PLAY_RE],
+  ]) {
+    match = content.match(regex);
+    if (match) { command = name; break; }
+  }
+  if (!command) return false;
+
+  const title = await titleFor(message).catch(() => 'sir');
+  const reply = (text) => message.reply(applyTitle(text, title));
+
+  if (!['search', 'history'].includes(command) && !allowed(message.author.id)) {
+    await reply("My apologies, sir, but I'm not authorised to take that order from you.");
+    return true;
+  }
+
+  try {
+    switch (command) {
+      case 'play':
+        await cmdPlay(message, match[1], reply);
+        break;
+      case 'pause': {
+        const r = await ctl('/pause', {});
+        await reply(`Paused at ${fmtTime(r.position)}, sir. Say "jarvis, resume" when you're ready.`);
+        break;
+      }
+      case 'resume': {
+        const r = await ctl('/resume', {});
+        startWatcher();
+        await reply(`Resuming from ${fmtTime(r.position)}, sir.`);
+        break;
+      }
+      case 'stop':
+        await stopAll();
+        await reply('Stream ended, sir.');
+        break;
+      case 'prev': {
+        const prevEp = previousEpisode();
+        if (!prevEp) {
+          await reply("There's no earlier episode in the library, sir.");
+          break;
+        }
+        const { item } = await startPlayback({ item: prevEp, series: current.series, episodes: current.episodes }, current);
+        await reply(`Going back to **${displayTitle(item)}**, sir.`);
+        break;
+      }
+      case 'remote':
+        if (!current) await reply('Nothing is playing at the moment, sir.');
+        else await postRemote({ fresh: true });
+        break;
+      case 'search':
+        await cmdSearch(message, match[2], (match[1] || 'all').toLowerCase(), reply);
+        break;
+      case 'history':
+        await cmdHistory(message, match[1] || '');
+        break;
+      case 'seekTo': {
+        const r = await ctl('/seek', { to: parseTime(match[1]) });
+        await reply(`Jumping to ${fmtTime(r.position)}, sir.`);
+        break;
+      }
+      case 'seekBy': {
+        const unit = (match[3] || 's').toLowerCase();
+        const amount = parseInt(match[2], 10) * (unit.startsWith('m') ? 60 : 1);
+        const sign = /back|rewind/i.test(match[1]) ? -1 : 1;
+        const r = await ctl('/seek', { by: sign * amount });
+        await reply(`Now at ${fmtTime(r.position)}, sir.`);
+        break;
+      }
+      case 'next': {
+        const next = nextEpisode();
+        if (!next) {
+          await reply("There's no next episode in the library, sir.");
+          break;
+        }
+        const { item } = await startPlayback({ item: next, series: current.series, episodes: current.episodes }, current);
+        await reply(`Moving on to **${displayTitle(item)}**, sir.`);
+        break;
+      }
+      case 'profile': {
+        const r = await ctl('/profile', { name: match[1].toUpperCase() });
+        await reply(
+          r.restarted
+            ? `Switched to profile ${r.profile}, sir. Picking up right where we were.`
+            : `Profile ${r.profile} is set, sir. It'll apply to the next thing I play.`
+        );
+        break;
+      }
+      case 'whichProfile': {
+        const s = await ctl('/status');
+        await reply(`We're on profile ${s.profile}, sir.`);
+        break;
+      }
+      case 'now': {
+        const s = await ctl('/status');
+        if (!['playing', 'paused'].includes(s.state)) {
+          await reply('Nothing is playing at the moment, sir.');
+        } else {
+          const total = s.duration ? ` / ${fmtTime(s.duration)}` : '';
+          await reply(`${s.state === 'paused' ? 'Paused on' : 'Now showing'} **${s.title}** at ${fmtTime(s.position)}${total} (profile ${s.profile}), sir.`);
+        }
+        break;
+      }
+    }
+  } catch (err) {
+    if (err.message === 'STREAMER_DOWN') {
+      await reply("The streaming account isn't online, sir. Someone may want to check senbo-streamer on the host machine.");
+    } else {
+      logger.error(`Watch command "${command}" failed:`, err);
+      await reply(`I'm afraid that didn't work, sir: ${err.message}`);
+    }
+  }
+  return true;
+}
+
+// ---------- remote control message (buttons) ----------
+
+const allowed = (userId) => !WATCH.allowedUserIds.length || WATCH.allowedUserIds.includes(userId);
+
+async function stopAll() {
+  await ctl('/stop', {});
+  if (current) {
+    history.update(current.entry, { ended: true });
+    await closeRemote('Stopped');
+  }
+  current = null;
+  stopWatcher();
+}
+
+async function poster(item) {
+  const id = item.Type === 'Episode' ? item.SeriesId || item.Id : item.Id;
+  try {
+    const url = new URL(`/Items/${id}/Images/Primary`, WATCH.jellyfinUrl);
+    url.searchParams.set('maxHeight', '360');
+    url.searchParams.set('quality', '85');
+    const res = await fetch(url, { headers: { Authorization: `MediaBrowser Token="${WATCH.jellyfinApiKey}"` }, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return null;
+    return Buffer.from(await res.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+function progressBar(pos, total, width = 16) {
+  if (!total) return '';
+  const filled = Math.min(width - 1, Math.round((pos / total) * (width - 1)));
+  return '▬'.repeat(filled) + '🔘' + '▬'.repeat(width - 1 - filled);
+}
+
+const btn = (id, label, style = ButtonStyle.Secondary, disabled = false) =>
+  new ButtonBuilder().setCustomId(`jr:${id}`).setLabel(label).setStyle(style).setDisabled(disabled);
+
+function remoteView(status) {
+  const item = current.item;
+  const paused = status?.state === 'paused';
+  const pos = status?.position ?? current.entry?.positionSec ?? 0;
+  const total = status?.duration || (item.RunTimeTicks ? item.RunTimeTicks / 1e7 : 0);
+  const isEp = item.Type === 'Episode';
+
+  const embed = new EmbedBuilder()
+    .setColor(paused ? 0xffb547 : 0xff8a3d)
+    .setAuthor({ name: paused ? '⏸  Paused' : '▶  Now showing' })
+    .setTitle(isEp ? item.SeriesName : displayTitle(item))
+    .setDescription(
+      [
+        isEp ? `**S${pad(item.ParentIndexNumber)}E${pad(item.IndexNumber)}**${item.Name ? ` · ${item.Name}` : ''}` : null,
+        total ? `${progressBar(pos, total)}\n\`${fmtTime(pos)} / ${fmtTime(total)}\`` : `\`${fmtTime(pos)}\``,
+      ].filter(Boolean).join('\n\n')
+    )
+    .setFooter({ text: [current.by?.name ? `Requested by ${current.by.name}` : null, status?.profile ? `profile ${status.profile}` : null, 'updates every 30 s'].filter(Boolean).join(' · ') });
+  if (current.posterUrl) embed.setThumbnail(current.posterUrl);
+
+  const noPrev = !isEp || !previousEpisode();
+  const noNext = !isEp || !nextEpisode();
+  const rows = [
+    new ActionRowBuilder().addComponents(
+      btn('prev', '⏮', ButtonStyle.Secondary, noPrev),
+      btn('back10', '−10s'),
+      btn('toggle', paused ? '▶ Resume' : '⏸ Pause', ButtonStyle.Primary),
+      btn('fwd30', '+30s'),
+      btn('next', '⏭', ButtonStyle.Secondary, noNext),
+    ),
+    new ActionRowBuilder().addComponents(
+      btn('back300', '−5m'),
+      btn('stop', '⏹ Stop', ButtonStyle.Danger),
+      btn('fwd300', '+5m'),
+      btn('refresh', '↻'),
+    ),
+  ];
+  return { embeds: [embed], components: rows };
+}
+
+let remoteBusy = Promise.resolve();
+
+/** Posts (fresh: new message at the bottom, for a new item) or updates the remote. */
+function postRemote({ fresh = false, status = null } = {}) {
+  remoteBusy = remoteBusy.then(async () => {
+    if (!current?.textChannel) return;
+    const st = status || (await ctl('/status').catch(() => null));
+    if (fresh || !current.remoteMsg) {
+      const old = current.remoteMsg;
+      current.remoteMsg = null;
+      if (old) await old.delete().catch(() => {});
+      const img = await poster(current.item);
+      current.posterUrl = null;
+      const view = remoteView(st);
+      if (img) view.embeds[0].setThumbnail('attachment://poster.jpg');
+      current.remoteMsg = await current.textChannel.send({ ...view, files: img ? [new AttachmentBuilder(img, { name: 'poster.jpg' })] : [] });
+      current.posterUrl = current.remoteMsg.embeds[0]?.thumbnail?.url || null;
+    } else {
+      await current.remoteMsg.edit(remoteView(st)).catch(() => { current.remoteMsg = null; });
+    }
+  }).catch((err) => logger.warn('Remote update failed:', err.message));
+  return remoteBusy;
+}
+
+async function closeRemote(label) {
+  const msg = current?.remoteMsg;
+  if (!msg) return;
+  current.remoteMsg = null;
+  const embed = EmbedBuilder.from(msg.embeds[0]).setAuthor({ name: `⏹  ${label}` }).setColor(0x5d6578).setFooter(null);
+  await msg.edit({ embeds: [embed], components: [] }).catch(() => {});
+}
+
+// ---------- search and history ----------
+
+async function cmdSearch(message, query, where, reply) {
+  await message.channel.sendTyping().catch(() => {});
+  const src = where === 'anime' ? 'anilist' : where;
+  const { imdb, anilist } = await searchAll(query, src);
+  const embeds = [];
+  const playable = [];
+
+  const section = (name, color, list) => {
+    if (!Array.isArray(list)) return embeds.push(new EmbedBuilder().setColor(color).setTitle(name).setDescription(`Couldn't reach ${name}: ${list.error}`));
+    if (!list.length) return;
+    const e = new EmbedBuilder().setColor(color).setTitle(`${name}: "${query}"`);
+    for (const r of list) {
+      if (r.inLibrary && !playable.some((p) => p.Id === r.inLibrary.Id)) playable.push(r.inLibrary);
+      const bits = [r.kind, r.years, r.episodes ? `${r.episodes} eps` : null, r.score ? `${r.score}%` : null].filter(Boolean).join(' · ');
+      e.addFields({
+        name: `${r.inLibrary ? '✅' : '▫️'} ${r.title}`.slice(0, 256),
+        value: `${bits}\n${r.inLibrary ? '**In our library**' : 'Not in the library'} · [${r.source === 'imdb' ? r.id : `AniList ${r.id}`}](${r.url})`.slice(0, 1024),
+      });
+    }
+    if (list[0]?.image) e.setThumbnail(list[0].image);
+    embeds.push(e);
+  };
+  section('IMDb', 0xf5c518, imdb);
+  section('AniList', 0x3db4f2, anilist);
+
+  if (!embeds.length) return reply(`Nothing came up for "${query}", sir.`);
+  const components = playable.length
+    ? [new ActionRowBuilder().addComponents(playable.slice(0, 5).map((i) => btn(`play:${i.Id}`, `▶ ${i.Name}`.slice(0, 80), ButtonStyle.Success)))]
+    : [];
+  return message.reply({ embeds, components });
+}
+
+async function cmdHistory(message, filter) {
+  const list = history.recent(10, filter);
+  if (!list.length) return message.reply(filter ? `Nothing matching "${filter}" in the watch history yet.` : 'The watch history is empty so far.');
+  const lines = list.map((e) => {
+    const when = `<t:${Math.floor(new Date(e.startedAt).getTime() / 1000)}:R>`;
+    const prog = e.finished ? '✓ finished' : e.durationSec ? `${fmtTime(e.positionSec)} / ${fmtTime(e.durationSec)}` : fmtTime(e.positionSec);
+    return `${when} **${e.title}**\n${prog}${e.by?.name ? ` · ${e.by.name}` : ''}`;
+  });
+  const embed = new EmbedBuilder()
+    .setColor(0xff8a3d)
+    .setTitle(filter ? `Watch history: "${filter}"` : 'Watch history')
+    .setDescription(lines.join('\n\n').slice(0, 4000));
+  return message.reply({ embeds: [embed] });
+}
+
+// ---------- button presses ----------
+
+async function handleWatchInteraction(interaction) {
+  if (!interaction.isButton() || !interaction.customId.startsWith('jr:')) return false;
+  const action = interaction.customId.slice(3);
+  const title = await titleFor({ author: interaction.user, member: interaction.member, client: interaction.client }).catch(() => 'sir');
+  const say = (text) => interaction.followUp({ content: applyTitle(text, title), ephemeral: true }).catch(() => {});
+
+  if (!allowed(interaction.user.id)) {
+    await interaction.reply({ content: applyTitle("My apologies, sir, but I'm not authorised to take that order from you.", title), ephemeral: true }).catch(() => {});
+    return true;
+  }
+  await interaction.deferUpdate().catch(() => {});
+
+  try {
+    if (action.startsWith('play:')) {
+      const voice = interaction.member?.voice?.channel;
+      if (!voice) return say("Do join a voice channel first, sir, and I'll put it on there."), true;
+      const it = await getItem(action.slice(5));
+      if (!it) return say("That's no longer in the library, sir."), true;
+      const found = it.Type === 'Series' ? await seriesStart(it) : { item: it };
+      if (found.missing) return say(`I'm afraid ${found.missing} isn't in the library yet, sir.`), true;
+      const { item } = await startPlayback(found, {
+        guildId: interaction.guildId, channelId: voice.id, textChannel: interaction.channel, subsMode: 'auto',
+        by: { id: interaction.user.id, name: interaction.member?.displayName || interaction.user.username },
+      });
+      logger.info(`${interaction.user.tag} started "${displayTitle(item)}" from search`);
+      return true;
+    }
+
+    if (!current) {
+      await interaction.message.edit({ components: [] }).catch(() => {});
+      return say('Nothing is playing at the moment, sir.'), true;
+    }
+    const seek = { back10: -10, fwd30: 30, back300: -300, fwd300: 300 }[action];
+    if (seek) {
+      await ctl('/seek', { by: seek });
+    } else if (action === 'toggle') {
+      const s = await ctl('/status');
+      if (s.state === 'paused') { await ctl('/resume', {}); startWatcher(); } else await ctl('/pause', {});
+    } else if (action === 'next' || action === 'prev') {
+      const ep = action === 'next' ? nextEpisode() : previousEpisode();
+      if (!ep) return say(`There's no ${action === 'next' ? 'next' : 'earlier'} episode in the library, sir.`), true;
+      await startPlayback({ item: ep, series: current.series, episodes: current.episodes }, current);
+      return true; // startPlayback posts a fresh remote
+    } else if (action === 'stop') {
+      await stopAll();
+      return true;
+    }
+    await postRemote({ fresh: interaction.message.id !== current.remoteMsg?.id });
+  } catch (err) {
+    if (err.message === 'STREAMER_DOWN') await say("The streaming account isn't online, sir.");
+    else { logger.error(`Remote button "${action}" failed:`, err); await say(`I'm afraid that didn't work, sir: ${err.message}`); }
+  }
+  return true;
+}
+
+module.exports = { handleWatchCommand, handleWatchInteraction };
+
