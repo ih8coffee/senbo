@@ -21,6 +21,14 @@ try {
   logger.warn('mediaSources not available — "play anime/movie/tv" disabled:', err.message);
 }
 
+// Source plugins (src/sources/*.js): "jarvis, play <command> <query>" for any command word a plugin claims.
+let sources = null;
+try {
+  sources = require('./sources');
+} catch (err) {
+  logger.warn('Media source plugins not loaded:', err.message);
+}
+
 const PREFIX = String.raw`^\s*(?:hey\s+)?jarvis[\s,:!.-]*(?:please\s+)?(?:can\s+you\s+)?`;
 const END = String.raw`[\s.!?]*$`;
 const re = (body) => new RegExp(PREFIX + body + END, 'i');
@@ -48,6 +56,8 @@ const MEDIA_PLAY_RE = re(String.raw`(?:play|put\s+on|stream|watch)\s+(anime|movi
 const RANDOM_RE = re(String.raw`(?:surprise\s+(?:me|us)|(?:(?:play|put\s+on|stream|show\s+(?:me|us))\s+)?(?:me\s+|us\s+)?(?:some(?:thing)?\s+|a\s+)?random(?:\s+(?:shit|stuff|crap|video|vid|thing|something))?)(?:\s+(?:about|on|with)\s+(.+?))?`);
 const AUTOPLAY_RE = re(String.raw`(?:turn\s+)?(?:autoplay\s+(on|off)|(on|off)\s+autoplay)`);
 const PLAY_RE = re(String.raw`(?:play|put\s+on|stream|watch)\s+(.+?)`);
+// "play <word> <query>": only used when <word> is a command claimed by a source plugin.
+const SOURCE_PLAY_RE = re(String.raw`(?:play|put\s+on|stream|watch)\s+(\S+)\s+(.+?)`);
 
 // Remembered between commands.
 let current = null; // { video, itemId?, textChannel, guildId, channelId, by, entry, remoteMsg, ticks, retried }
@@ -205,7 +215,7 @@ function withInlineSubtitle(item) {
   }
 }
 
-async function startMediaPlayback(item, ctx, start = 0) {
+async function startMediaPlayback(item, ctx, start = 0, meta = {}) {
   await ctl('/play', {
     guildId: ctx.guildId,
     channelId: ctx.channelId,
@@ -238,7 +248,8 @@ async function startMediaPlayback(item, ctx, start = 0) {
   };
   try {
     current.entry = history.begin({
-      title: item.title, kind: 'media', series: '', url: '', ids: { media: item.id },
+      title: item.title, kind: 'media', series: '', url: '', ids: meta.ids || { media: item.id },
+      season: meta.season ?? null, episode: meta.episode ?? null,
       by: current.by, guildId: ctx.guildId, durationSec: item.durationSeconds || null, startSec: start,
     });
   } catch (err) {
@@ -573,6 +584,43 @@ async function cmdPlayMedia(message, match, reply) {
   }
 }
 
+// "jarvis, play <command> <query> [season N] [episode N]" for a command claimed by a source plugin.
+async function cmdPlaySource(message, match, reply) {
+  const src = sources.findSource(match[1]);
+  let query = match[2].trim();
+  // YouTube keeps its own path: playlists, the queue, autoplay and retries.
+  if (src.name === 'youtube') return cmdPlay(message, query, reply);
+
+  const voice = message.member?.voice?.channel;
+  if (!voice) return reply("Do join a voice channel first, sir, and I'll put it on there.");
+  const by = who(message.author, message.member);
+
+  // "season N" / "episode N" only at the end, so links and file paths stay intact.
+  let season = null;
+  let episode = null;
+  let m;
+  while ((m = query.match(/\s+(season|episode|ep)\.?\s*(\d+)\s*$/i))) {
+    if (m[1].toLowerCase() === 'season') season = parseInt(m[2], 10);
+    else episode = parseInt(m[2], 10);
+    query = query.slice(0, m.index).trim();
+  }
+  if (!query) return reply('What would you like me to play, sir?');
+
+  await message.channel.sendTyping().catch(() => {});
+  logger.info(`${message.author.tag} asked ${src.name} for "${query}"${season ? ` season ${season}` : ''}${episode ? ` episode ${episode}` : ''}`);
+  try {
+    const { item, ids } = await sources.resolveItem(match[1], query, { season, episode, user: by, guildId: message.guildId });
+    await startMediaPlayback(item, { guildId: message.guildId, channelId: voice.id, textChannel: message.channel, by }, 0, { ids, season, episode });
+    logger.info(`${message.author.tag} started ${src.name} "${item.title}" in #${voice.name}`);
+    return reply(`Right away, sir. Now showing **${item.title}** in ${voice}.`);
+  } catch (err) {
+    if (err.message === 'STREAMER_DOWN') throw err; // handled by handleWatchCommand
+    if (err.nothing) return reply(`Nothing came up on ${src.name} for "${query}", sir.`);
+    logger.error(`Media source ${src.name} failed:`, err);
+    return reply(`I'm afraid I couldn't start that, sir: ${err.message}`);
+  }
+}
+
 async function cmdSearch(message, query, where, reply) {
   await message.channel.sendTyping().catch(() => {});
   if (where === 'imdb' || where === 'anilist' || where === 'anime') {
@@ -660,7 +708,10 @@ async function handleWatchCommand(message) {
 
   let command = null;
   let match = null;
-  for (const [name, regex] of [
+  // Source plugins first, but only when the word after "play" is a command a plugin claims.
+  const sourceMatch = sources ? content.match(SOURCE_PLAY_RE) : null;
+  if (sourceMatch && sources.findSource(sourceMatch[1])) { command = 'playSource'; match = sourceMatch; }
+  if (!command) for (const [name, regex] of [
     ['history', HISTORY_RE], ['search', SEARCH_RE], ['remote', REMOTE_RE], ['showQueue', SHOW_QUEUE_RE],
     ['clearQueue', CLEAR_QUEUE_RE], ['queue', QUEUE_RE], ['prev', PREV_RE], ['next', NEXT_RE],
     ['seekTo', SEEK_TO_RE], ['seekBy', SEEK_BY_RE], ['pause', PAUSE_RE], ['resume', RESUME_RE], ['stop', STOP_RE],
@@ -696,6 +747,9 @@ async function handleWatchCommand(message) {
         break;
       case 'playMedia': // NEW
         await cmdPlayMedia(message, match, reply);
+        break;
+      case 'playSource':
+        await cmdPlaySource(message, match, reply);
         break;
       case 'queue':
         await cmdPlay(message, match[1], reply, { toQueue: true });
