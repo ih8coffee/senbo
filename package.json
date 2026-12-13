@@ -1,6 +1,6 @@
 {
   "name": "discord-imgchest-bot",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "Discord bot that uploads images posted in a channel to imgchest.com and replies with the link.",
   "main": "index.js",
   "type": "commonjs",
