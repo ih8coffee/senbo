@@ -44,6 +44,9 @@ const WHICH_PROFILE_RE = re(String.raw`(?:which|what)\s+(?:profile|encoder|mode)
 // NEW: media play — "play anime X", "play movie Y", "play tv Z".
 // Must be checked BEFORE PLAY_RE, otherwise the generic rule catches it and tries YouTube.
 const MEDIA_PLAY_RE = re(String.raw`(?:play|put\s+on|stream|watch)\s+(anime|movie|tv)\s+(.+?)`);
+// "jarvis, put on some random shit", "play something random", "surprise me", "random video about cats"
+const RANDOM_RE = re(String.raw`(?:surprise\s+(?:me|us)|(?:(?:play|put\s+on|stream|show\s+(?:me|us))\s+)?(?:me\s+|us\s+)?(?:some(?:thing)?\s+|a\s+)?random(?:\s+(?:shit|stuff|crap|video|vid|thing|something))?)(?:\s+(?:about|on|with)\s+(.+?))?`);
+const AUTOPLAY_RE = re(String.raw`(?:turn\s+)?(?:autoplay\s+(on|off)|(on|off)\s+autoplay)`);
 const PLAY_RE = re(String.raw`(?:play|put\s+on|stream|watch)\s+(.+?)`);
 
 // Remembered between commands.
@@ -133,7 +136,7 @@ const isPlaylistLink = (s) => isUrl(s) && /[?&]list=/.test(s) && !/[?&]v=|youtu\
 async function ctl(p, body) {
   let res;
   try {
-    res = await fetch(`http://127.0.0.1:${WATCH.streamerPort}${p}`, {
+    res = await fetch(`http://${WATCH.streamerHost}:${WATCH.streamerPort}${p}`, {
       method: body === undefined ? 'GET' : 'POST',
       headers: { 'content-type': 'application/json', 'x-streamer-secret': WATCH.streamerSecret },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -189,12 +192,25 @@ async function startPlayback(target, ctx, start = 0) {
 // NEW: media item playback (Anivexa / Miruro / VidSrc). Item comes from mediaSources.js
 // and already has the { id, title, path, headers?, subtitle?, durationSeconds? } shape the
 // streamer expects. We set retried:true so the watcher skips the YouTube-specific retry path.
+// The streamer may run on another machine and can't read our temp files: send subtitles inline.
+function withInlineSubtitle(item) {
+  const p = item?.subtitle?.path;
+  if (!p) return item;
+  try {
+    const data = require('fs').readFileSync(p).toString('base64');
+    return { ...item, subtitle: { data, ext: require('path').extname(p) || '.ass' } };
+  } catch (err) {
+    logger.warn(`Could not read subtitle file ${p}: ${err.message}`);
+    return item;
+  }
+}
+
 async function startMediaPlayback(item, ctx, start = 0) {
   await ctl('/play', {
     guildId: ctx.guildId,
     channelId: ctx.channelId,
     start,
-    item,
+    item: withInlineSubtitle(item),
   });
 
   const prev = current;
@@ -231,6 +247,45 @@ async function startMediaPlayback(item, ctx, start = 0) {
   startWatcher();
   postRemote({ fresh: true });
   return item;
+}
+
+// ---------- autoplay (related videos when the queue runs out) ----------
+
+let autoRelated = WATCH.autoplay;
+const autoSeen = []; // YouTube ids autoplay already picked, so it doesn't loop
+
+/** Plays something related to `video`. Resolves to the new video, or null. */
+async function playRelated(video) {
+  if (!video?.id || video.isLive) return null;
+  const idOf = (t) => (t.match(/[?&]v=([\w-]{11})/) || [])[1];
+  const recent = new Set([video.id, ...autoSeen, ...played.map((p) => idOf(p.target)).filter(Boolean)]);
+
+  // 1) YouTube's Mix for the video (closest to YouTube's own autoplay). Often comes back empty.
+  let pickId = null;
+  try {
+    const mix = await ytPlaylist(`https://www.youtube.com/watch?v=${video.id}&list=RD${video.id}`, 25);
+    logger.info(`Autoplay mix for "${video.title}": ${mix.items.length} videos`);
+    pickId = mix.items.map((i) => idOf(i.target)).find((id) => id && !recent.has(id)) || null;
+  } catch (err) {
+    logger.warn('Autoplay mix lookup failed:', err.message);
+  }
+
+  // 2) Fallback: search on the title's main words and pick one of the top results at random.
+  if (!pickId) {
+    const words = String(video.title || '').replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter((w) => w.length > 2).slice(0, 6).join(' ');
+    const query = words || video.channel || '';
+    if (!query) return null;
+    const results = await ytSearch(query, 15);
+    const pool = results.filter((r) => r.id && !recent.has(r.id) && r.duration >= 30 && r.duration <= 3600);
+    logger.info(`Autoplay search "${query}": ${pool.length} candidates`);
+    if (!pool.length) return null;
+    pickId = pool[Math.floor(Math.random() * Math.min(pool.length, 8))].id;
+  }
+
+  const v = await startPlayback(watchUrl(pickId), { ...current });
+  autoSeen.push(v.id);
+  if (autoSeen.length > 100) autoSeen.shift();
+  return v;
 }
 
 /** Next in the queue (1) or the previous video (-1). Resolves to the video, or null if there isn't one. */
@@ -270,6 +325,15 @@ function startWatcher() {
         logger.error('Autoplay failed:', err);
       }
       if (up) return current.textChannel?.send(`Up next: **${up.title}**.`).catch(() => {});
+      // Queue is empty: keep going with something related (YouTube only; scraped items have no "related").
+      if (autoRelated && !current.itemId) {
+        try {
+          const rel = await playRelated(finished);
+          if (rel) return current.textChannel?.send(`Autoplay: **${rel.title}**${rel.channel ? ` (${rel.channel})` : ''}. Say "jarvis, autoplay off" to stop.`).catch(() => {});
+        } catch (err) {
+          logger.warn('Related autoplay failed:', err.message);
+        }
+      }
       current.textChannel?.send(`That's the end of **${finished.title}**.`).catch(() => {});
       await closeRemote('Finished');
       current = null;
@@ -555,6 +619,41 @@ async function cmdHistory(message, filter) {
   return message.reply({ embeds: [embed] });
 }
 
+// ---------- random video ----------
+
+const RANDOM_SEEDS = [
+  'funny video', 'satisfying video', 'weird video', 'cool science experiment', 'unexpected ending',
+  'animal fails', 'cooking disaster', 'how it\'s made', 'tiny desk concert', 'skateboarding tricks',
+  'retro commercial', 'obscure 2000s music video', 'documentary short', 'parkour', 'magic trick revealed',
+  'world record attempt', 'insane engineering', 'nature footage 4k', 'stand up comedy clip', 'speedrun highlight',
+  'movie scene breakdown', 'street food', 'factory process', 'cat compilation', 'drone footage',
+  'one hit wonder', 'video essay', 'live performance', 'prank gone wrong', 'mini documentary',
+];
+const recentRandom = []; // last picks, so the same video doesn't come up twice in a row
+
+async function cmdRandom(message, topic, reply) {
+  const voice = message.member?.voice?.channel;
+  if (!voice) return reply("Do join a voice channel first, sir, and I'll find you something.");
+  await message.channel.sendTyping().catch(() => {});
+
+  const query = topic?.trim() || RANDOM_SEEDS[Math.floor(Math.random() * RANDOM_SEEDS.length)];
+  const results = await ytSearch(query, 20);
+  // 30 s to 20 min, and not something we picked recently
+  let pool = results.filter((r) => r.id && r.duration >= 30 && r.duration <= 1200 && !recentRandom.includes(r.id));
+  if (!pool.length) pool = results.filter((r) => r.id);
+  if (!pool.length) return reply('YouTube came up empty on that one, sir. Try again?');
+
+  const pick = pool[Math.floor(Math.random() * pool.length)];
+  recentRandom.push(pick.id);
+  if (recentRandom.length > 50) recentRandom.shift();
+
+  logger.info(`${message.author.tag} asked for something random ("${query}") -> "${pick.title}"`);
+  const v = await startPlayback(watchUrl(pick.id), {
+    guildId: message.guildId, channelId: voice.id, textChannel: message.channel, by: who(message.author, message.member),
+  });
+  return reply(`Something random it is, sir. Now showing **${v.title}**${v.channel ? ` (${v.channel})` : ''}.`);
+}
+
 async function handleWatchCommand(message) {
   if (!WATCH.enabled || !message.guildId) return false;
   const content = message.content || '';
@@ -566,7 +665,7 @@ async function handleWatchCommand(message) {
     ['clearQueue', CLEAR_QUEUE_RE], ['queue', QUEUE_RE], ['prev', PREV_RE], ['next', NEXT_RE],
     ['seekTo', SEEK_TO_RE], ['seekBy', SEEK_BY_RE], ['pause', PAUSE_RE], ['resume', RESUME_RE], ['stop', STOP_RE],
     ['now', NOW_RE], ['profile', PROFILE_RE], ['whichProfile', WHICH_PROFILE_RE],
-    ['playMedia', MEDIA_PLAY_RE], ['play', PLAY_RE], // CHANGED: media before generic play
+    ['autoplay', AUTOPLAY_RE], ['random', RANDOM_RE], ['playMedia', MEDIA_PLAY_RE], ['play', PLAY_RE], // CHANGED: media before generic play
   ]) {
     match = content.match(regex);
     if (match) { command = name; break; }
@@ -585,6 +684,15 @@ async function handleWatchCommand(message) {
     switch (command) {
       case 'play':
         await cmdPlay(message, match[1], reply);
+        break;
+      case 'random':
+        await cmdRandom(message, match[1], reply);
+        break;
+      case 'autoplay':
+        autoRelated = (match[1] || match[2]).toLowerCase() === 'on';
+        await reply(autoRelated
+          ? "Autoplay is on, sir. When the queue runs out I'll keep going with something related."
+          : "Autoplay is off, sir. I'll stop when the queue runs out.");
         break;
       case 'playMedia': // NEW
         await cmdPlayMedia(message, match, reply);
@@ -635,7 +743,12 @@ async function handleWatchCommand(message) {
         break;
       }
       case 'next': {
-        const v = await advance(1);
+        let v = await advance(1);
+        // Empty queue: with autoplay on, skip to something related instead.
+        if (!v && autoRelated && current && !current.itemId) {
+          v = await playRelated(current.video).catch((err) => { logger.warn('Skip to related failed:', err.message); return null; });
+          if (!v) logger.warn(`Skip to related found nothing for "${current.video?.title}" (${current.video?.id})`);
+        }
         await reply(v ? `Moving on to **${v.title}**, sir.` : 'Nothing is queued, sir. Say "jarvis, queue …" to add something.');
         break;
       }

@@ -45,6 +45,8 @@ if (MC.enabled && !MC.serverDir) {
 // ---- Watching together ("jarvis, play <YouTube search or link>") ----
 // Optional. Only enabled when STREAMER_CONTROL_SECRET is set (see watch.env).
 const WATCH = {
+  // Where the streamer runs: 127.0.0.1 = this machine; a LAN IP (e.g. the desktop) when it runs elsewhere.
+  streamerHost: (process.env.STREAMER_CONTROL_HOST || '127.0.0.1').trim(),
   streamerPort: parseInt(process.env.STREAMER_CONTROL_PORT || '7700', 10),
   streamerSecret: (process.env.STREAMER_CONTROL_SECRET || '').trim(),
   allowedUserIds: list(process.env.WATCH_ALLOWED_USER_IDS), // empty = anyone
