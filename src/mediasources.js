@@ -1,17 +1,39 @@
-﻿// src/mediaSources.js — resolves Anivexa / Miruro / TMDB-Embed-API into the
+// src/mediaSources.js — resolves Anivexa / Miruro / TMDB-Embed-API into the
 // same `item` shape watch.js already sends to the streamer's /play.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFile } = require('child_process');
 
 const COORENLABS = (process.env.COORENLABS_BASE || 'http://localhost:3000').replace(/\/$/, '');
 const TMDB_KEY = (process.env.TMDB_API_KEY || '').trim();
+const FFPROBE = 'C:\\Program Files\\Jellyfin\\Server\\ffprobe.exe';
 const TMDB_EMBED = (process.env.TMDB_EMBED_BASE || 'http://127.0.0.1:9090').replace(/\/$/, '');
 
 function headersToLines(obj) {
   if (!obj) return undefined;
   if (typeof obj === 'string') return obj.endsWith('\r\n') ? obj : obj + '\r\n';
   return Object.entries(obj).map(([k, v]) => `${k}: ${v}`).join('\r\n') + '\r\n';
+}
+
+function probeEnglishTrack(url, headers) {
+  return new Promise((resolve) => {
+    if (!url || /\/ts-proxy/.test(url)) return resolve(undefined);
+    const args = ['-v', 'error', '-allowed_extensions', 'ALL', '-show_entries', 'stream=index,codec_type:stream_tags=language,title', '-of', 'json', '-probesize', '5000000', '-analyzeduration', '5000000'];
+    if (headers) args.push('-headers', headers);
+    args.push(url);
+    
+    execFile(FFPROBE, args, { timeout: 10000 }, (err, stdout) => {
+      if (err) return resolve(undefined);
+      try {
+        const streams = JSON.parse(stdout).streams || [];
+        const audio = streams.filter(s => s.codec_type === 'audio');
+        const eng = audio.find(s => /^(en|eng|english)$/i.test(s.tags?.language || '') || /english/i.test(s.tags?.title || ''));
+        if (eng) return resolve(eng.index);
+      } catch {}
+      resolve(undefined);
+    });
+  });
 }
 
 function mergeHeaders(...sources) {
@@ -106,26 +128,43 @@ async function resolveMiruro({ anilistId, episode = 1, category = 'all', provide
   };
 }
 
-// ---------- TMDB-Embed-API (replaces the old VidSrc scraper) ----------
-//
-// Response shape: { success, streams: [ { name, title, url, quality, provider, subtitles? } ] }
-// Real HLS is served via /m3u8-proxy?url=…; full-file downloads come through
-// /ts-proxy?url=… (20-66 GB MKVs — unusable for live streaming). The picker
-// below strongly prefers HLS over ts-proxy, prefers 1080p (matching the
-// streamer's 720p output), and rewards streams with subtitles.
+// ---------- TMDB-Embed-API ----------
 
-function pickBestStream(streams) {
-  const candidates = (streams || [])
+function probeAudioLanguages(url, headers, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    if (/\/ts-proxy/.test(url)) return resolve(null); 
+    
+    const args = ['-v', 'error', '-allowed_extensions', 'ALL', '-select_streams', 'a', '-show_entries', 'stream_tags=language', '-of', 'csv=p=0'];
+    if (headers) args.push('-headers', headers);
+    args.push('-probesize', '5000000', '-analyzeduration', '5000000');
+    args.push(url);
+    
+    execFile(FFPROBE, args, { timeout: timeoutMs, windowsHide: true }, (err, stdout) => {
+      if (err) return resolve(null);
+      const langs = stdout.split(/\r?\n/).filter(Boolean).map(l => l.trim().toLowerCase());
+      resolve(langs);
+    });
+  });
+}
+
+function isLikelyEnglish(s) {
+  const text = `${s.name || ''} ${s.title || ''} ${s.provider || ''} ${s.quality || ''}`.toLowerCase();
+  if (/\b(hindi|hin|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|urdu)\b/.test(text)) return false;
+  if (/\b(eng|english)\b/.test(text)) return true;
+  if (/\b(jpn|japanese|spa|spanish|fre|french|ger|german|rus|russian|por|portuguese)\b/.test(text)) return false;
+  return true;
+}
+
+function rankStreams(streams) {
+  return (streams || [])
     .filter((s) => typeof s.url === 'string' && s.url.length > 0)
+    .filter((s) => !/\/ts-proxy/.test(s.url))
     .map((s) => {
       let score = 0;
       const url = s.url;
 
-      // HLS (m3u8-proxy) is a real stream; ts-proxy is a whole-file download.
       if (/\/m3u8-proxy/.test(url)) score += 100;
-      else if (/\/ts-proxy/.test(url)) score += 30;
 
-      // Aim for 1080p — slightly above the streamer's 720p output but small enough to stream.
       const q = String(s.quality || '').toLowerCase();
       if (q.includes('1080')) score += 50;
       else if (q.includes('720')) score += 40;
@@ -135,15 +174,12 @@ function pickBestStream(streams) {
       else if (q.includes('2160') || q.includes('4k')) score += 10;
 
       if (Array.isArray(s.subtitles) && s.subtitles.length) score += 10;
-
-      // Known decoy domain — fake proxy URL that never resolves to real media.
       if (/fzmovies\.cms/i.test(url)) score -= 500;
 
       return { s, score };
     })
-    .sort((a, b) => b.score - a.score);
-
-  return candidates[0]?.s;
+    .sort((a, b) => b.score - a.score)
+    .map(c => c.s);
 }
 
 async function resolveVidsrc({ tmdbId, type = 'movie', season = null, episode = null }) {
@@ -165,37 +201,74 @@ async function resolveVidsrc({ tmdbId, type = 'movie', season = null, episode = 
   }
 
   const streams = Array.isArray(data.streams) ? data.streams : [];
-  if (!streams.length) throw new Error(`No streams returned for TMDB ${tmdbId} (${kind}${type === 'tv' ? ` S${season}E${episode}` : ''})`);
+  if (!streams.length) throw new Error(`No streams returned for TMDB ${tmdbId}`);
 
-  const best = pickBestStream(streams);
-  if (!best) throw new Error('TMDB-Embed-API returned streams but none had a usable URL');
+  const ranked = rankStreams(streams);
+  if (!ranked.length) throw new Error('TMDB-Embed-API returned streams but none had a usable URL');
+
+  let best = null;
+  for (const candidate of ranked) {
+    if (!isLikelyEnglish(candidate)) {
+      console.log(`[Vidsrc] Skipping stream based on metadata (likely non-English): ${candidate.title || candidate.name || candidate.url}`);
+      continue;
+    }
+    
+    const candidateHeaders = candidate.headers ? headersToLines(candidate.headers) : undefined;
+    const langs = await probeAudioLanguages(candidate.url, candidateHeaders);
+    
+    if (langs && langs.length > 0) {
+      const hasEng = langs.some(l => !l || /^(en|eng|english|und|unknown)$/i.test(l));
+      const hasHin = langs.some(l => /^(hi|hin|hindi|tam|tel|mal|kan|ben|mar|pun|urd)$/i.test(l));
+      
+      if (hasEng && !hasHin) {
+        console.log(`[Vidsrc] Selected stream with English audio: ${candidate.title || candidate.name}`);
+        best = candidate;
+        break;
+      }
+      if (hasEng && hasHin) {
+        console.log(`[Vidsrc] Selected stream with dual audio (incl. English): ${candidate.title || candidate.name}`);
+        best = candidate;
+        break;
+      }
+      console.log(`[Vidsrc] Skipping stream (probed audio: ${langs.join(',')}): ${candidate.title || candidate.name}`);
+    } else {
+      if (!best) best = candidate;
+    }
+  }
+
+  if (!best) {
+    best = ranked[0];
+    console.log(`[Vidsrc] WARNING: No English stream found/verified. Falling back to top-ranked stream: ${best.title || best.name}`);
+  }
 
   const headers = best.headers ? headersToLines(best.headers) : undefined;
 
-  // Prefer an English subtitle track, otherwise the first one offered.
   const sub = Array.isArray(best.subtitles)
     ? (best.subtitles.find((x) => /^en/i.test(x.lang || '')) || best.subtitles[0])
     : null;
   const subPath = sub?.url ? await downloadSubtitle(sub.url) : undefined;
 
-  // Titles from some providers contain a newline and a size — keep just the first line.
   const cleanTitle = String(best.title || '').split('\n')[0].trim();
   const qualityTag = best.quality ? ` [${best.quality}]` : '';
   const providerTag = best.provider ? ` via ${best.provider}` : '';
   const fallback = type === 'movie' ? `Movie TMDB ${tmdbId}` : `S${season}E${episode} TMDB ${tmdbId}`;
   const title = (cleanTitle || fallback) + qualityTag + providerTag;
 
+  // Final check to get the index
+  const audioIndex = await probeEnglishTrack(best.url, headers);
+
   return {
     id: `tmdbembed:${tmdbId}:${type}:${season ?? ''}:${episode ?? ''}:${best.provider || 'any'}:${best.quality || ''}`,
     title: title.slice(0, 256),
     path: best.url,
     headers,
+    audioIndex: audioIndex,
     subtitle: subPath ? { path: subPath } : undefined,
     durationSeconds: undefined,
   };
 }
 
-// ---------- TMDB search (used by watch.js to resolve a title to an id) ----------
+// ---------- TMDB search ----------
 
 async function tmdbSearch(query) {
   if (!TMDB_KEY) throw new Error('TMDB_API_KEY is not set in watch.env');
