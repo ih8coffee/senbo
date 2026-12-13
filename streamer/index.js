@@ -41,11 +41,24 @@ const CONSTANT_FPS = (process.env.STREAM_CONSTANT_FPS || 'true').trim().toLowerC
 const ENCODER = (process.env.STREAM_ENCODER || 'libx264').trim(); // or h264_qsv (Intel Quick Sync) / h264_nvenc
 // "go-live" (screen share) or "camera" (webcam-style video in the voice channel)
 const STREAM_TYPE = (process.env.STREAM_TYPE || 'go-live').trim() === 'camera' ? 'camera' : 'go-live';
+// How far video may drift from audio (ms) before the library corrects it. The library's
+// default (20ms) is tighter than one audio packet, so it kept "correcting" a steady -20ms
+// offset: sending frames back-to-back, then holding one for a whole extra frame = stutter.
+const SYNC_TOLERANCE_MS = int(process.env.STREAM_SYNC_TOLERANCE_MS, 80);
+// Seconds between keyframes. Keyframes are 5-10x bigger than normal frames and go through the
+// library's send pacer slowly, delaying the frames behind them: fewer = fewer micro-hitches.
+const KEYFRAME_SEC = int(process.env.STREAM_KEYFRAME_SEC, 3);
+// Viewer-side buffer we ask Discord clients for (RTP playout-delay hint). The library asks for
+// 0-100 ms (show every frame instantly); a real minimum lets late frames be absorbed like audio.
+// Applied to audio and video alike so lip sync holds. 0 = leave the library's values.
+const PLAYOUT_DELAY_MS = int(process.env.STREAM_PLAYOUT_DELAY_MS, 300);
 const IDLE_LEAVE_MS = int(process.env.STREAM_IDLE_LEAVE_MINUTES, 10) * 60 * 1000;
 
 const JELLYFIN_FFMPEG = 'C:\\Program Files\\Jellyfin\\Server\\ffmpeg.exe';
 const FFMPEG =
   (process.env.FFMPEG_PATH || '').trim() || (fs.existsSync(JELLYFIN_FFMPEG) ? JELLYFIN_FFMPEG : 'ffmpeg');
+const FFPROBE = (process.env.FFPROBE_PATH || '').trim() ||
+  FFMPEG.replace(/ffmpeg(\.exe)?$/i, (m) => m.replace('ffmpeg', 'ffprobe'));
 
 // CoorenLabs proxy for Anivexa/Miruro (see https://github.com/CoorenLabs/Anime-API).
 const COORENLABS = (process.env.COORENLABS_BASE || 'http://localhost:3000').replace(/\/$/, '');
@@ -90,12 +103,13 @@ const stats = {
   video: null,
   audio: null,
   reset(kind) {
-    this[kind] = { n: 0, last: 0, maxGap: 0, stalls: 0, worstStallFrames: 0, frametime: 0, maxSend: 0, sendSlow: 0, drifts: [] };
+    this[kind] = { syncFixes: 0, n: 0, last: 0, maxGap: 0, stalls: 0, worstStallFrames: 0, frametime: 0, maxSend: 0, sendSlow: 0, drifts: [] };
   },
 };
 stats.reset('video');
 stats.reset('audio');
 let lastStallLog = 0;
+let sentVideoPts = 0; // ms of video actually sent since the current ffmpeg started
 
 async function instrumentStreams() {
   try {
@@ -103,6 +117,21 @@ async function instrumentStreams() {
     const { VideoStream } = await import(new URL('./media/VideoStream.js', base).href);
     const { AudioStream } = await import(new URL('./media/AudioStream.js', base).href);
     const { WebRtcConnWrapper } = await import(new URL('./client/voice/WebRtcWrapper.js', base).href);
+    const { BaseMediaStream } = await import(new URL('./media/BaseMediaStream.js', base).href);
+    Object.defineProperty(BaseMediaStream.prototype, 'syncTolerance', {
+      configurable: true,
+      get() { return SYNC_TOLERANCE_MS; },
+      set() {},
+    });
+    // Count how often A/V sync correction kicks in (each one bends frame timing).
+    const originalReset = BaseMediaStream.prototype.resetTimingCompensation;
+    BaseMediaStream.prototype.resetTimingCompensation = function () {
+      if (this._startTime !== undefined) {
+        const st = this.constructor.name === 'AudioStream' ? stats.audio : stats.video;
+        if (st) st.syncFixes++;
+      }
+      return originalReset.call(this);
+    };
     const originalSetPacketizer = WebRtcConnWrapper.prototype.setPacketizer;
     WebRtcConnWrapper.prototype.setPacketizer = function (codec) {
       if (this._reusePacketizer && this._videoPacketizer) {
@@ -110,8 +139,40 @@ async function instrumentStreams() {
         return;
       }
       this._reusePacketizer = false;
-      return originalSetPacketizer.call(this, codec);
+      const r = originalSetPacketizer.call(this, codec);
+      if (PLAYOUT_DELAY_MS > 0) {
+        const min = Math.round(PLAYOUT_DELAY_MS / 10);
+        const max = Math.round((PLAYOUT_DELAY_MS + 200) / 10);
+        for (const pk of [this._videoPacketizer, this._audioPacketizer]) {
+          if (!pk) continue;
+          pk.rtpConfig.playoutDelayMin = min;
+          pk.rtpConfig.playoutDelayMax = max;
+        }
+        log(`Asked viewers for a ${min * 10}-${max * 10}ms playout buffer (audio and video).`);
+      }
+      return r;
     };
+
+    // RTP timestamps only advance per frame sent. Across a gap (switching videos, pause/resume,
+    // seek) wall time moves on but the timestamps don't, so viewers' clients treat the new
+    // frames as late and skip/rush to catch up. Advance each track's timestamp by the gap.
+    const GAP_MS = 250;
+    for (const [fn, key] of [['sendVideoFrame', '_videoPacketizer'], ['sendAudioFrame', '_audioPacketizer']]) {
+      const original = WebRtcConnWrapper.prototype[fn];
+      const lastKey = `_lastSendAt_${key}`;
+      WebRtcConnWrapper.prototype[fn] = function (frame, frametime) {
+        const now = performance.now();
+        const pk = this[key];
+        const last = this[lastKey];
+        if (pk && last && now - last > GAP_MS) {
+          const gap = now - last - frametime;
+          if (gap > 0) pk.rtpConfig.timestamp += Math.round((gap * pk.rtpConfig.clockRate) / 1000);
+          if (fn === 'sendVideoFrame') log(`Gap of ${Math.round(now - last)}ms before this video: RTP timestamps advanced to match.`);
+        }
+        this[lastKey] = now;
+        return original.call(this, frame, frametime);
+      };
+    }
 
     for (const [kind, Cls] of [['video', VideoStream], ['audio', AudioStream]]) {
       const original = Cls.prototype._sendFrame;
@@ -141,13 +202,14 @@ async function instrumentStreams() {
           const send = performance.now() - t0;
           if (send > st.maxSend) st.maxSend = send;
           if (send > frametime) st.sendSlow++;
+          if (kind === 'video' && this.pts !== undefined) sentVideoPts = this.pts;
           if (kind === 'video' && this.pts !== undefined && this.syncStream?.pts !== undefined) {
             st.drifts.push(this.pts - this.syncStream.pts);
           }
         }
       };
     }
-    log('Frame timing stats enabled.');
+    log(`Frame timing stats enabled. A/V sync tolerance ${SYNC_TOLERANCE_MS}ms, keyframe every ${KEYFRAME_SEC}s, playout buffer ${PLAYOUT_DELAY_MS}ms.`);
   } catch (err) {
     log('Could not enable frame timing stats:', err.message);
   }
@@ -166,7 +228,7 @@ setInterval(() => {
     : 'A/V drift ?';
   log(
     `stats: video ${(v.n / secs).toFixed(1)}fps, max gap ${Math.round(v.maxGap)}ms, stalls ${v.stalls} (worst ~${v.worstStallFrames} frames), ` +
-      `slow sends ${v.sendSlow}, max send ${Math.round(v.maxSend)}ms | audio ${(a.n / secs).toFixed(1)}pkt/s, max gap ${Math.round(a.maxGap)}ms, stalls ${a.stalls} | ${drift}`
+      `slow sends ${v.sendSlow}, max send ${Math.round(v.maxSend)}ms, sync fixes ${v.syncFixes} | audio ${(a.n / secs).toFixed(1)}pkt/s, max gap ${Math.round(a.maxGap)}ms, stalls ${a.stalls} | ${drift}`
   );
   const keepLast = (st) => st.last;
   const lv = keepLast(v);
@@ -391,6 +453,11 @@ function escapeFilterPath(p) {
   return s;
 }
 
+// HLS-only demuxer options. ffmpeg refuses to open any other input (YouTube's direct
+// googlevideo files, local files) when given them: "Error opening input files: Option not found".
+const isHls = (src) => /^https?:\/\//i.test(src) && !/googlevideo\.com/i.test(src);
+const hlsOpts = (src) => (isHls(src) ? ['-allowed_extensions', 'ALL', '-allowed_segment_extensions', 'ALL', '-extension_picky', '0'] : []);
+
 // One ffmpeg input. Network sources (YouTube) ride out short drops and get the headers they need.
 function input(src, item, start) {
   const net = /^https?:\/\//i.test(src);
@@ -400,7 +467,7 @@ function input(src, item, start) {
     // ask in 10 MB pieces and seek with byte ranges (tested: 5:00 seek in ~8 s instead of hanging).
     ...(/googlevideo\.com/i.test(src) ? ['-seekable', '1', '-request_size', '10485760'] : []),
     ...(net
-      ? ['-reconnect', '1', '-reconnect_on_network_error', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-allowed_extensions', 'ALL', '-allowed_segment_extensions', 'ALL', '-extension_picky', '0',
+      ? ['-reconnect', '1', '-reconnect_on_network_error', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', ...hlsOpts(src),
          ...(item.headers ? ['-headers', String(item.headers).replace(/\r?\n?$/, '\r\n')] : [])]
       : []),
     '-i', src,
@@ -446,17 +513,54 @@ function ffmpegArgs(item, start) {
     '-vf', vf.join(','),
     ...encoder,
     '-b:v', `${BITRATE}k`, '-maxrate', `${Math.round(BITRATE * 1.5)}k`, '-bufsize', `${Math.round(BITRATE * prof.bufMult)}k`,
-    '-bf', '0', ...(prof.fixedGop ? ['-g', String(FPS)] : []), '-force_key_frames', 'expr:gte(t,n_forced*1)',
+    '-bf', '0', ...(prof.fixedGop ? ['-g', String(FPS)] : []), '-force_key_frames', `expr:gte(t,n_forced*${KEYFRAME_SEC})`,
     '-c:a', 'libopus', '-b:a', '128k', '-ac', '2', '-lfe_mix_level', '1', '-ar', '48000',
     '-sn', '-dn',
     '-f', 'nut', 'pipe:1',
   ];
 }
 
+// ---------- probe: English audio track + source frame rate ----------
+
+async function probe(item) {
+  if (item._probed) return;
+  item._probed = true;
+  const args = ['-v', 'error', '-probesize', '5000000', '-analyzeduration', '5000000', '-show_entries',
+    'stream=index,codec_type,r_frame_rate:stream_tags=language,title', '-of', 'json',
+    ...hlsOpts(item.path),
+    ...(item.headers ? ['-headers', String(item.headers).replace(/\r?\n?$/, '\r\n')] : []), item.path];
+  const out = await new Promise((resolve) => {
+    let buf = '';
+    let errBuf = '';
+    let p;
+    try { p = spawn(FFPROBE, args, { windowsHide: true }); } catch (e) { return resolve({ buf: '', code: -1, err: `failed to start ${FFPROBE}: ${e.message}` }); }
+    const t = setTimeout(() => { try { p.kill(); } catch {} }, 15000);
+    p.stdout.on('data', (c) => (buf += c));
+    p.stderr.on('data', (c) => (errBuf = (errBuf + c).slice(-400)));
+    p.on('close', (code) => { clearTimeout(t); resolve({ buf, code, err: errBuf.trim() }); });
+    p.on('error', (e) => { clearTimeout(t); resolve({ buf: '', code: -1, err: `${FFPROBE}: ${e.message}` }); });
+  });
+  let streams = [];
+  try { streams = JSON.parse(out.buf).streams || []; } catch {}
+  if (!streams.length) log(`Probe found no streams (exit ${out.code}): ${out.err || 'no error output'}`);
+
+  const v = streams.find((s) => s.codec_type === 'video');
+  if (v?.r_frame_rate && !item.fps) {
+    const [n, d] = v.r_frame_rate.split('/').map(Number);
+    if (n && d) item.fps = n / d;
+  }
+  if (item.audioPath || Number.isInteger(item.audioIndex)) return;
+  const audio = streams.filter((s) => s.codec_type === 'audio');
+  const isEng = (s) => /^(en|eng|english)$/i.test(s.tags?.language || '') || /english/i.test(s.tags?.title || '');
+  const eng = audio.find((s) => isEng(s) && !/commentary/i.test(s.tags?.title || '')) || audio.find(isEng);
+  if (eng) item.audioIndex = eng.index;
+  log(`Probe: ${item.fps ? item.fps.toFixed(3) + 'fps' : 'fps ?'}, ${audio.length} audio track(s), ${eng ? `English = stream ${eng.index}` : 'no English tag, using first'}`);
+}
+
 // ---------- playback ----------
 
 function position() {
-  if (session) return session.start + (Date.now() - session.startedAt) / 1000;
+  if (session) return session.start + sentVideoPts / 1000;
   return last?.position ?? 0;
 }
 
@@ -508,6 +612,7 @@ async function play(item, guildId, channelId, start = 0) {
   clearIdle();
   await ensureVoice(guildId, channelId);
 
+  await probe(item);
   const abort = new AbortController();
   const ff = spawn(FFMPEG, ffmpegArgs(item, start), { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let stderr = '';
@@ -535,6 +640,7 @@ async function play(item, guildId, channelId, start = 0) {
 
   stats.reset('video');
   stats.reset('audio');
+  sentVideoPts = 0;
   const s = { item, guildId, channelId, start, startedAt: Date.now(), abort, ff };
   session = s;
   state = 'playing';
@@ -546,7 +652,7 @@ async function play(item, guildId, channelId, start = 0) {
     .then(async () => {
       const code = await exited;
       if (session !== s) return;
-      const endPos = s.start + (Date.now() - s.startedAt) / 1000;
+      const endPos = s.start + sentVideoPts / 1000;
       session = null;
       last.position = endPos;
       if (code && code !== 0) {
@@ -561,7 +667,7 @@ async function play(item, guildId, channelId, start = 0) {
     })
     .catch(async (err) => {
       if (abort.signal.aborted || session !== s) return;
-      const endPos = s.start + (Date.now() - s.startedAt) / 1000;
+      const endPos = s.start + sentVideoPts / 1000;
       session = null;
       last.position = endPos;
       state = 'error';
@@ -649,6 +755,15 @@ const handlers = {
     return { ok: true };
   },
 };
+
+// Run state-changing calls one at a time, so button spam can't start two ffmpegs at once.
+let chain = Promise.resolve();
+const serial = (fn) => (b) => {
+  const p = chain.then(() => fn(b));
+  chain = p.catch(() => {});
+  return p;
+};
+for (const k of Object.keys(handlers)) if (!k.startsWith('GET ')) handlers[k] = serial(handlers[k]);
 
 const server = http.createServer(async (req, res) => {
   const send = (code, obj) => {
